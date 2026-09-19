@@ -775,7 +775,7 @@ html_body = f"""<html>
     {period_start.strftime('%d-%b-%Y')} to {(period_end_exclusive - pd.Timedelta(days=1)).strftime('%d-%b-%Y')}
     (<b>{days_in_period} days</b>).</p>
 
-    <p><b>Pan-India Inventory Days:</b></p>
+    <p><b>Pan-India Inventory Days: {pan_india_days_rounded}</b></p>
 
     {table_html}
 
