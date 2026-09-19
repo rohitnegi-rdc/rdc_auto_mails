@@ -23,6 +23,9 @@ from googleapiclient.discovery import build
 
 JOB = "interorg"   # Oracle/SMTP/recipients/sheet settings come from .env (see config.py)
 
+# Only entries shipped more than this many hours ago are reported (default 72 = 3 days).
+MIN_AGE_HOURS = float(config.env("INTERORG_MIN_AGE_HOURS", "72"))
+
 # ----------------------------------------------------------------------
 # Responsibility master (Master_Data_Auto_Mail Google Sheet, read with the
 # same service account as the cement inventory mailer).
@@ -80,8 +83,9 @@ def fetch_data_from_oracle():
                     and receipt_source_code = 'INVENTORY'
                     AND rsl.to_organization_id = dest_org.organization_id
                     AND rsh.organization_id = source_org.organization_id
+                    AND rsh.shipped_date <= SYSDATE - :min_age_hours / 24
               """  # Replace with your query
-            cursor.execute(query)
+            cursor.execute(query, {"min_age_hours": MIN_AGE_HOURS})
             rows = cursor.fetchall()
             # Convert to DataFrame for easy manipulation
             columns = [desc[0] for desc in cursor.description]
