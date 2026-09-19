@@ -1,0 +1,24 @@
+# Secrets - never commit
+.env
+.env.*
+.env.example
+secrets/
+*.pem
+*.key
+
+# Generated at runtime
+output/
+logs/
+__pycache__/
+*.pyc
+
+# Virtualenvs
+venv/
+.venv/
+env/
+
+# Local/data files
+*.csv
+*.xlsx
+~$*
+old files/

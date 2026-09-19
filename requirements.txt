@@ -1,0 +1,6 @@
+pandas
+openpyxl
+oracledb
+python-dotenv
+google-api-python-client
+google-auth
