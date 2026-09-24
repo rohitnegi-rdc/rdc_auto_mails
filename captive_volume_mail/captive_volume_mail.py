@@ -11,7 +11,7 @@ Volume = Sales order issues (transaction_type_id 33) of CUM items. The "Sales Or
 rows (type 52) under the same source type are staging moves that net to zero, so they are
 left out rather than ABS()-ed in (that would triple the volume).
 
-Columns: Captive plants | Plant Capacity (cum/hr) | Captive Volume (Today, MTD) |
+Columns: Captive plants | Captive Volume (Today, MTD) |
          Comm. Volume (Today, MTD) | MTD Volume | Captive vol % | Comm. vol %
 ("Today" reads "Yesterday" when CAPTIVE_REPORT_DAY=yesterday.) All numbers are whole numbers;
 Total, MTD Volume and the % columns are worked out from the rounded plant figures.
@@ -22,7 +22,6 @@ the volume per plant x customer tagged Captive / Comm.
 .env settings:
   CAPTIVE_PLANTS     plant code : captive customer account number(s), '|' between accounts
                      e.g.  BE1:144182, H17:149345|149290
-  CAPTIVE_CAPACITY   plant code : capacity in cum/hr, e.g.  BE1:60, H17:30
   CAPTIVE_REPORT_DAY today (default) or yesterday
 """
 import sys
@@ -67,20 +66,7 @@ def parse_plants(value) -> dict[str, set[str]]:
     return plants
 
 
-def parse_capacity(value) -> dict[str, float]:
-    """'BE1:60, H17:30' -> {'BE1': 60.0, 'H17': 30.0}"""
-    caps = {}
-    for entry in config.as_list(value):
-        code, _, cap = entry.partition(":")
-        try:
-            caps[code.strip().upper()] = float(cap)
-        except ValueError:
-            raise RuntimeError(f"CAPTIVE_CAPACITY entry {entry!r} is not CODE:NUMBER")
-    return caps
-
-
 CAPTIVE_PLANTS = parse_plants(config.env("CAPTIVE_PLANTS", required=True))
-CAPACITY = parse_capacity(config.env("CAPTIVE_CAPACITY", ""))
 REPORT_DAY = (config.env("CAPTIVE_REPORT_DAY", "today") or "today").strip().lower()
 if REPORT_DAY not in ("today", "yesterday"):
     raise RuntimeError(f"CAPTIVE_REPORT_DAY must be 'today' or 'yesterday', not {REPORT_DAY!r}")
@@ -125,7 +111,6 @@ def fetch_df(conn, sql: str, binds: dict | None = None):
 # the day sub-column is labelled after CAPTIVE_REPORT_DAY: "Today" or "Yesterday"
 TODAY, MTD = REPORT_DAY.capitalize(), "MTD"
 PLANT_COL = "Captive plants"
-CAP_COL = "Plant Capacity (cum/hr)"
 CAPTIVE_GRP = "Captive Volume (cum)"
 COMM_GRP = "Comm. Volume (cum)"
 MTD_COL = "MTD Volume (cum)"
@@ -192,9 +177,6 @@ def build_report(conn, mtd_start, day_start, day_end):
     missing = [c for c in codes if c not in names]
     if missing:
         print(f"WARNING: plant code(s) not found in ERP: {', '.join(missing)}")
-    no_cap = [c for c in codes if c not in CAPACITY]
-    if no_cap:
-        print(f"WARNING: no CAPTIVE_CAPACITY for: {', '.join(no_cap)}")
 
     df_vol["ACCT"] = df_vol["ACCT"].astype(str).str.strip()
     df_vol["IS_CAPTIVE"] = pd.Series(
@@ -208,7 +190,6 @@ def build_report(conn, mtd_start, day_start, day_end):
         name = names.get(code, "")
         rows.append({
             PLANT_COL: f"{name} ({code})" if name else code,
-            CAP_COL: round_int(CAPACITY.get(code)),
             # whole numbers per plant; Total / MTD / % below are built from these so rows add up
             CAPTIVE_TODAY: round_int(cap["DAY_QTY"].sum()),
             CAPTIVE_MTD: round_int(cap["MTD_QTY"].sum()),
@@ -219,12 +200,10 @@ def build_report(conn, mtd_start, day_start, day_end):
     df = pd.DataFrame(rows)
     df = pd.concat([df, pd.DataFrame([{
         PLANT_COL: "Total",
-        CAP_COL: sum(round_int(CAPACITY.get(c, 0)) for c in codes),
         **{k: df[k].sum() for k in [CAPTIVE_TODAY, CAPTIVE_MTD,
                                     COMM_TODAY, COMM_MTD]},
     }])], ignore_index=True)
 
-    df[CAP_COL] = df[CAP_COL].astype("Int64")     # stays whole even when a plant has no capacity
     df[MTD_COL] = df[CAPTIVE_MTD] + df[COMM_MTD]
     total = df[MTD_COL].where(df[MTD_COL] != 0)
     df[CAPTIVE_PCT] = (df[CAPTIVE_MTD] / total * 100).fillna(0).map(round_int)
@@ -263,7 +242,6 @@ def fmt_pct(x) -> str:
 def df_to_html(df: pd.DataFrame) -> str:
     head1 = (
         f'<th rowspan="2" style="{TH}">{PLANT_COL}</th>'
-        f'<th rowspan="2" style="{TH}">{CAP_COL}</th>'
         f'<th colspan="2" style="{TH}">{CAPTIVE_GRP}</th>'
         f'<th colspan="2" style="{TH}">{COMM_GRP}</th>'
         f'<th rowspan="2" style="{TH}">{MTD_COL}</th>'
@@ -278,7 +256,6 @@ def df_to_html(df: pd.DataFrame) -> str:
         extra = "font-weight:bold;background-color:#f2f2f2;" if is_total else ""
         cells = [
             (escape(str(r[PLANT_COL])), "left"),
-            (fmt_vol(r[CAP_COL]), "right"),
             (fmt_vol(r[CAPTIVE_TODAY]), "right"),
             (fmt_vol(r[CAPTIVE_MTD]), "right"),
             (fmt_vol(r[COMM_TODAY]), "right"),
@@ -300,7 +277,7 @@ def df_to_plain(df: pd.DataFrame) -> str:
     lines = []
     for _, r in df.iterrows():
         lines.append(
-            f"{r[PLANT_COL]}: capacity {fmt_vol(r[CAP_COL])} cum/hr | "
+            f"{r[PLANT_COL]}: "
             f"captive {fmt_vol(r[CAPTIVE_TODAY])} {TODAY.lower()} / {fmt_vol(r[CAPTIVE_MTD])} MTD | "
             f"comm. {fmt_vol(r[COMM_TODAY])} {TODAY.lower()} / {fmt_vol(r[COMM_MTD])} MTD | "
             f"MTD {fmt_vol(r[MTD_COL])} | captive {fmt_pct(r[CAPTIVE_PCT])}, comm. {fmt_pct(r[COMM_PCT])}"
@@ -332,7 +309,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
     ws["A1"].font = Font(bold=True, size=12)
 
     # Header rows 3-4: single columns span both rows; the two volume groups split into Today / MTD
-    groups = [(PLANT_COL, None), (CAP_COL, None), (CAPTIVE_GRP, [TODAY, MTD]),
+    groups = [(PLANT_COL, None), (CAPTIVE_GRP, [TODAY, MTD]),
               (COMM_GRP, [TODAY, MTD]), (MTD_COL, None), (CAPTIVE_PCT, None), (COMM_PCT, None)]
     col = 1
     for title, subs in groups:
@@ -351,7 +328,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
             cell = ws.cell(row=r, column=c)
             cell.font, cell.fill, cell.border, cell.alignment = bold, head_fill, border, center
 
-    fields = [PLANT_COL, CAP_COL, CAPTIVE_TODAY, CAPTIVE_MTD, COMM_TODAY, COMM_MTD,
+    fields = [PLANT_COL, CAPTIVE_TODAY, CAPTIVE_MTD, COMM_TODAY, COMM_MTD,
               MTD_COL, CAPTIVE_PCT, COMM_PCT]
     for i, (_, r) in enumerate(df.iterrows(), start=5):
         is_total = r[PLANT_COL] == "Total"
