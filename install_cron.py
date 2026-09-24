@@ -28,6 +28,7 @@ JOBS = {
     "credit":    "credit_limit_mail/final_credit_limit_mail.py",
     "interorg":  "interorg_mail/ERPMailAlert1.py",
     "ultrafine": "ultrafine_mail/UF_mail.py",
+    "captive":   "captive_volume_mail/captive_volume_mail.py",
 }
 
 BEGIN = "# BEGIN cashflow-mail-jobs (managed by install_cron.py - do not edit by hand)"
