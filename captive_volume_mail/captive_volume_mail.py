@@ -23,6 +23,10 @@ the volume per plant x customer tagged Captive / Comm.
   CAPTIVE_PLANTS     plant code : captive customer account number(s), '|' between accounts
                      e.g.  BE1:144182, H17:149345|149290
   CAPTIVE_REPORT_DAY today (default) or yesterday
+  CAPTIVE_MASTER_SHEET_ID / _TAB / _GID
+                     Master_Data_Auto_Mail Google Sheet. In prod, the "PM Email id" of every
+                     plant in CAPTIVE_PLANTS (matched on "ERP Code") is added to CAPTIVE_CC.
+                     If the sheet can't be read the report still goes, with the fixed CC only.
 """
 import sys
 from pathlib import Path
@@ -31,6 +35,7 @@ import config  # shared settings (.env at repo root)
 
 import math
 import os
+import traceback
 from datetime import datetime, time, timedelta
 from email.message import EmailMessage
 from html import escape
@@ -70,6 +75,62 @@ CAPTIVE_PLANTS = parse_plants(config.env("CAPTIVE_PLANTS", required=True))
 REPORT_DAY = (config.env("CAPTIVE_REPORT_DAY", "today") or "today").strip().lower()
 if REPORT_DAY not in ("today", "yesterday"):
     raise RuntimeError(f"CAPTIVE_REPORT_DAY must be 'today' or 'yesterday', not {REPORT_DAY!r}")
+
+# Plant managers (CC) come from the Master_Data_Auto_Mail Google Sheet, read with the shared
+# service account. Needs the header columns "ERP Code" and "PM Email id".
+MASTER_SHEET_ID = config.env("CAPTIVE_MASTER_SHEET_ID", required=True)
+MASTER_SHEET_TAB = config.env("CAPTIVE_MASTER_SHEET_TAB", "")        # blank -> resolve by gid
+MASTER_SHEET_GID = int(config.env("CAPTIVE_MASTER_SHEET_GID", "0"))  # the #gid= of the tab
+
+
+def load_pm_emails() -> dict[str, list[str]]:
+    """ERP code -> plant manager address(es) from the master sheet's "PM Email id" column."""
+    rows = config.read_sheet(MASTER_SHEET_ID, MASTER_SHEET_TAB, MASTER_SHEET_GID)
+
+    def col(header, *keywords):
+        return next((i for i, c in enumerate(header)
+                     if all(k in str(c).strip().lower() for k in keywords)), None)
+
+    # header row = the first of the top 15 naming both the ERP code and the PM email columns
+    hdr_i = next((i for i, r in enumerate(rows[:15])
+                  if col(r, "erp", "code") is not None and col(r, "pm", "mail") is not None), None)
+    if hdr_i is None:
+        raise ValueError("No header row with 'ERP Code' and 'PM Email id' in the first 15 rows "
+                         "of the master sheet")
+    code_c, pm_c = col(rows[hdr_i], "erp", "code"), col(rows[hdr_i], "pm", "mail")
+
+    pm = {}
+    for r in rows[hdr_i + 1:]:
+        r = r + [""] * (max(code_c, pm_c) + 1 - len(r))           # Sheets clips trailing blanks
+        code = str(r[code_c]).strip().upper()
+        if code:
+            pm.setdefault(code, config.as_list(r[pm_c]))
+    return pm
+
+
+def plant_manager_cc() -> list[str]:
+    """PM addresses for the plants in CAPTIVE_PLANTS; [] (and a logged error) if the sheet fails."""
+    try:
+        pm = load_pm_emails()
+    except Exception:
+        # the report still goes out; the plant managers just aren't copied this time
+        print("ERROR: could not read the master Google Sheet; plant managers not CC'd.\n"
+              + traceback.format_exc())
+        return []
+    no_pm = [c for c in sorted(CAPTIVE_PLANTS) if not pm.get(c)]
+    if no_pm:
+        print(f"WARNING: no PM Email id in the master sheet for: {', '.join(no_pm)}")
+    return merge_addresses(*(pm.get(c, []) for c in sorted(CAPTIVE_PLANTS)))
+
+
+def merge_addresses(*lists) -> list[str]:
+    """Concatenate, dropping blanks and case-insensitive duplicates (first spelling kept)."""
+    seen, out = set(), []
+    for a in (a for lst in lists for a in lst):
+        if a and a.lower() not in seen:
+            seen.add(a.lower())
+            out.append(a)
+    return out
 
 
 # ----------------------------
@@ -372,7 +433,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
 # ----------------------------
 # Email
 # ----------------------------
-def send_email(df, report_date, mtd_start, attachment_path):
+def send_email(df, report_date, mtd_start, attachment_path, to, cc):
     day_str = report_date.strftime("%d-%b-%Y")
     mtd_str = f"{mtd_start.strftime('%d-%b-%Y')} to {day_str}"
     subject = f"{config.subject_prefix(JOB)}Captive Plant Volume Report: {day_str}"
@@ -396,9 +457,9 @@ def send_email(df, report_date, mtd_start, attachment_path):
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = config.SMTP_FROM
-    msg["To"] = ", ".join(MAIL_TO)
-    if MAIL_CC:
-        msg["Cc"] = ", ".join(MAIL_CC)
+    msg["To"] = ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
     msg.set_content(plain)
     msg.add_alternative(html, subtype="html")
 
@@ -412,7 +473,7 @@ def send_email(df, report_date, mtd_start, attachment_path):
     )
 
     with config.smtp_server() as s:
-        s.send_message(msg, to_addrs=MAIL_TO + MAIL_CC)
+        s.send_message(msg, to_addrs=to + cc)
 
 
 # ----------------------------
@@ -428,9 +489,15 @@ def main():
     finally:
         conn.close()
 
+    # Plant managers go on CC in prod only; in test mode everything goes to CAPTIVE_TEST_TO
+    pm_cc = plant_manager_cc()
+    cc = merge_addresses(MAIL_CC, pm_cc) if config.is_prod(JOB) else MAIL_CC
+    if not config.is_prod(JOB):
+        print(f"[test] plant managers not mailed; prod would CC: {', '.join(pm_cc) or '(none)'}")
+
     xlsx = save_excel(df, detail, report_date, mtd_start, now)
-    send_email(df, report_date, mtd_start, xlsx)
-    print(f"Sent [{config.mode(JOB)}] to {', '.join(MAIL_TO + MAIL_CC)} "
+    send_email(df, report_date, mtd_start, xlsx, MAIL_TO, cc)
+    print(f"Sent [{config.mode(JOB)}] to {', '.join(MAIL_TO + cc)} "
           f"for {report_date} ({len(CAPTIVE_PLANTS)} plants): {xlsx}")
     print(df.to_string(index=False))
 
