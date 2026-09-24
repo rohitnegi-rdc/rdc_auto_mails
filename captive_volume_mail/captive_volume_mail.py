@@ -13,6 +13,8 @@ left out rather than ABS()-ed in (that would triple the volume).
 
 Columns: Captive plants | Plant Capacity (cum/hr) | Captive Volume (Today, MTD) |
          Comm. Volume (Today, MTD) | MTD Volume | Captive vol % | Comm. vol %
+("Today" reads "Yesterday" when CAPTIVE_REPORT_DAY=yesterday.) All numbers are whole numbers;
+Total, MTD Volume and the % columns are worked out from the rounded plant figures.
 MTD Volume = Captive MTD + Comm. MTD; both % columns are shares of MTD Volume.
 The same table goes into an Excel attachment ("Report" tab), plus a "Customer Detail" tab with
 the volume per plant x customer tagged Captive / Comm.
@@ -28,6 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # shared settings (.env at repo root)
 
+import math
 import os
 from datetime import datetime, time, timedelta
 from email.message import EmailMessage
@@ -119,7 +122,8 @@ def fetch_df(conn, sql: str, binds: dict | None = None):
 # ----------------------------
 # Build Report
 # ----------------------------
-TODAY, MTD = "Today", "MTD"
+# the day sub-column is labelled after CAPTIVE_REPORT_DAY: "Today" or "Yesterday"
+TODAY, MTD = REPORT_DAY.capitalize(), "MTD"
 PLANT_COL = "Captive plants"
 CAP_COL = "Plant Capacity (cum/hr)"
 CAPTIVE_GRP = "Captive Volume (cum)"
@@ -128,8 +132,14 @@ MTD_COL = "MTD Volume (cum)"
 CAPTIVE_PCT = "Captive vol %"
 COMM_PCT = "Comm. Vol %"
 # sub-columns under the two volume groups
-CAPTIVE_TODAY, CAPTIVE_MTD = "Captive Today", "Captive MTD"
-COMM_TODAY, COMM_MTD = "Comm. Today", "Comm. MTD"
+CAPTIVE_TODAY, CAPTIVE_MTD = f"Captive {TODAY}", "Captive MTD"
+COMM_TODAY, COMM_MTD = f"Comm. {TODAY}", "Comm. MTD"
+DETAIL_DAY, DETAIL_MTD = f"{TODAY} (cum)", "MTD (cum)"
+
+
+def round_int(x):
+    """Nearest whole number, halves rounded up (Python's round() sends 0.5 to the even side)."""
+    return None if x is None or pd.isna(x) else int(math.floor(float(x) + 0.5))
 
 
 def build_report(conn, mtd_start, day_start, day_end):
@@ -198,25 +208,27 @@ def build_report(conn, mtd_start, day_start, day_end):
         name = names.get(code, "")
         rows.append({
             PLANT_COL: f"{name} ({code})" if name else code,
-            CAP_COL: CAPACITY.get(code),
-            CAPTIVE_TODAY: float(cap["DAY_QTY"].sum()),
-            CAPTIVE_MTD: float(cap["MTD_QTY"].sum()),
-            COMM_TODAY: float(comm["DAY_QTY"].sum()),
-            COMM_MTD: float(comm["MTD_QTY"].sum()),
+            CAP_COL: round_int(CAPACITY.get(code)),
+            # whole numbers per plant; Total / MTD / % below are built from these so rows add up
+            CAPTIVE_TODAY: round_int(cap["DAY_QTY"].sum()),
+            CAPTIVE_MTD: round_int(cap["MTD_QTY"].sum()),
+            COMM_TODAY: round_int(comm["DAY_QTY"].sum()),
+            COMM_MTD: round_int(comm["MTD_QTY"].sum()),
         })
 
     df = pd.DataFrame(rows)
     df = pd.concat([df, pd.DataFrame([{
         PLANT_COL: "Total",
-        CAP_COL: sum(CAPACITY.get(c, 0) for c in codes),
+        CAP_COL: sum(round_int(CAPACITY.get(c, 0)) for c in codes),
         **{k: df[k].sum() for k in [CAPTIVE_TODAY, CAPTIVE_MTD,
                                     COMM_TODAY, COMM_MTD]},
     }])], ignore_index=True)
 
+    df[CAP_COL] = df[CAP_COL].astype("Int64")     # stays whole even when a plant has no capacity
     df[MTD_COL] = df[CAPTIVE_MTD] + df[COMM_MTD]
     total = df[MTD_COL].where(df[MTD_COL] != 0)
-    df[CAPTIVE_PCT] = (df[CAPTIVE_MTD] / total * 100).fillna(0)
-    df[COMM_PCT] = (df[COMM_MTD] / total * 100).fillna(0)
+    df[CAPTIVE_PCT] = (df[CAPTIVE_MTD] / total * 100).fillna(0).map(round_int)
+    df[COMM_PCT] = (df[COMM_MTD] / total * 100).fillna(0).map(round_int)
 
     # Customer-level breakdown for the attachment (lets the captive mapping be checked)
     detail = pd.DataFrame({
@@ -225,9 +237,9 @@ def build_report(conn, mtd_start, day_start, day_end):
         "Customer Account": df_vol["ACCT"],
         "Customer Name": df_vol["CUSTOMER"],
         "Type": df_vol["IS_CAPTIVE"].map({True: "Captive", False: "Comm."}),
-        "Today (cum)": df_vol["DAY_QTY"].astype(float),
-        "MTD (cum)": df_vol["MTD_QTY"].astype(float),
-    }).sort_values(["Plant Code", "Type", "MTD (cum)"], ascending=[True, True, False])
+        DETAIL_DAY: df_vol["DAY_QTY"].map(round_int),
+        DETAIL_MTD: df_vol["MTD_QTY"].map(round_int),
+    }).sort_values(["Plant Code", "Type", DETAIL_MTD], ascending=[True, True, False])
     return df, detail.reset_index(drop=True)
 
 
@@ -241,11 +253,11 @@ TD = "border:1px solid #999;padding:6px 8px;"
 def fmt_vol(x) -> str:
     if x is None or pd.isna(x):
         return "-"
-    return f"{x:,.0f}" if abs(x) >= 1 or x == 0 else f"{x:.1f}"
+    return f"{round_int(x):,}"
 
 
 def fmt_pct(x) -> str:
-    return f"{x:.1f}%"
+    return f"{round_int(x)}%"
 
 
 def df_to_html(df: pd.DataFrame) -> str:
@@ -289,8 +301,8 @@ def df_to_plain(df: pd.DataFrame) -> str:
     for _, r in df.iterrows():
         lines.append(
             f"{r[PLANT_COL]}: capacity {fmt_vol(r[CAP_COL])} cum/hr | "
-            f"captive {fmt_vol(r[CAPTIVE_TODAY])} today / {fmt_vol(r[CAPTIVE_MTD])} MTD | "
-            f"comm. {fmt_vol(r[COMM_TODAY])} today / {fmt_vol(r[COMM_MTD])} MTD | "
+            f"captive {fmt_vol(r[CAPTIVE_TODAY])} {TODAY.lower()} / {fmt_vol(r[CAPTIVE_MTD])} MTD | "
+            f"comm. {fmt_vol(r[COMM_TODAY])} {TODAY.lower()} / {fmt_vol(r[COMM_MTD])} MTD | "
             f"MTD {fmt_vol(r[MTD_COL])} | captive {fmt_pct(r[CAPTIVE_PCT])}, comm. {fmt_pct(r[COMM_PCT])}"
         )
     return "\n".join(lines)
@@ -350,7 +362,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
             cell = ws.cell(row=i, column=c, value=None if pd.isna(val) else val)
             cell.border = border
             if c > 1:
-                cell.number_format = "0.0%" if f in (CAPTIVE_PCT, COMM_PCT) else "#,##0.0"
+                cell.number_format = "0%" if f in (CAPTIVE_PCT, COMM_PCT) else "#,##0"
             if is_total:
                 cell.font, cell.fill = bold, head_fill
 
@@ -370,7 +382,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
         cell.font, cell.fill, cell.border, cell.alignment = bold, head_fill, border, center
     for row in wd.iter_rows(min_row=2, min_col=6, max_col=7):
         for cell in row:
-            cell.number_format = "#,##0.0"
+            cell.number_format = "#,##0"
     for letter, width in zip("ABCDEFG", [11, 30, 16, 50, 10, 13, 13]):
         wd.column_dimensions[letter].width = width
     wd.freeze_panes = "A2"
