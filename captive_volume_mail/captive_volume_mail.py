@@ -436,7 +436,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
 def send_email(df, report_date, mtd_start, attachment_path, to, cc):
     day_str = report_date.strftime("%d-%b-%Y")
     mtd_str = f"{mtd_start.strftime('%d-%b-%Y')} to {day_str}"
-    subject = f"{config.subject_prefix(JOB)}Captive Plant Volume Report: {day_str}"
+    subject = f"{config.subject_prefix(JOB)}Captive Plants with Commercial Volume Tracker"
     as_of = " (till the time of this mail)" if REPORT_DAY == "today" else ""
 
     plain = (
