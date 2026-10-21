@@ -16,6 +16,8 @@ Columns: Captive plants | Captive Volume (Today, MTD) |
 ("Today" reads "Yesterday" when CAPTIVE_REPORT_DAY=yesterday.) All numbers are whole numbers;
 Total, MTD Volume and the % columns are worked out from the rounded plant figures.
 MTD Volume = Captive MTD + Comm. MTD; both % columns are shares of MTD Volume.
+Plants are listed by Comm. vol % (highest first, Total last), and the Comm. vol % cell is
+shaded green (60%+), yellow (40-60%) or red (under 40%).
 The same table goes into an Excel attachment ("Report" tab), plus a "Customer Detail" tab with
 the volume per plant x customer tagged Captive / Comm.
 
@@ -270,6 +272,11 @@ def build_report(conn, mtd_start, day_start, day_end):
     df[CAPTIVE_PCT] = (df[CAPTIVE_MTD] / total * 100).fillna(0).map(round_int)
     df[COMM_PCT] = (df[COMM_MTD] / total * 100).fillna(0).map(round_int)
 
+    # plants by Comm. vol % (highest first), Total stays last
+    is_total = df[PLANT_COL] == "Total"
+    df = pd.concat([df[~is_total].sort_values(COMM_PCT, ascending=False, kind="stable"),
+                    df[is_total]], ignore_index=True)
+
     # Customer-level breakdown for the attachment (lets the captive mapping be checked)
     detail = pd.DataFrame({
         "Plant Code": df_vol["ORG_CODE"],
@@ -300,6 +307,15 @@ def fmt_pct(x) -> str:
     return f"{round_int(x)}%"
 
 
+def comm_pct_colors(pct) -> tuple[str, str]:
+    """(background, text) hex for Comm. vol %: 60%+ green, 40-60% yellow, under 40% red."""
+    if pct >= 60:
+        return "C6EFCE", "006100"
+    if pct >= 40:
+        return "FFEB9C", "9C5700"
+    return "FFC7CE", "9C0006"
+
+
 def df_to_html(df: pd.DataFrame) -> str:
     head1 = (
         f'<th rowspan="2" style="{TH}">{PLANT_COL}</th>'
@@ -315,18 +331,20 @@ def df_to_html(df: pd.DataFrame) -> str:
     for _, r in df.iterrows():
         is_total = r[PLANT_COL] == "Total"
         extra = "font-weight:bold;background-color:#f2f2f2;" if is_total else ""
+        bg, fg = comm_pct_colors(r[COMM_PCT])
         cells = [
-            (escape(str(r[PLANT_COL])), "left"),
-            (fmt_vol(r[CAPTIVE_TODAY]), "right"),
-            (fmt_vol(r[CAPTIVE_MTD]), "right"),
-            (fmt_vol(r[COMM_TODAY]), "right"),
-            (fmt_vol(r[COMM_MTD]), "right"),
-            (fmt_vol(r[MTD_COL]), "right"),
-            (fmt_pct(r[CAPTIVE_PCT]), "right"),
-            (fmt_pct(r[COMM_PCT]), "right"),
+            (escape(str(r[PLANT_COL])), "left", ""),
+            (fmt_vol(r[CAPTIVE_TODAY]), "right", ""),
+            (fmt_vol(r[CAPTIVE_MTD]), "right", ""),
+            (fmt_vol(r[COMM_TODAY]), "right", ""),
+            (fmt_vol(r[COMM_MTD]), "right", ""),
+            (fmt_vol(r[MTD_COL]), "right", ""),
+            (fmt_pct(r[CAPTIVE_PCT]), "right", ""),
+            (fmt_pct(r[COMM_PCT]), "right", f"background-color:#{bg};color:#{fg};"),
         ]
         body.append("<tr>" + "".join(
-            f'<td style="{TD}text-align:{align};{extra}">{val}</td>' for val, align in cells
+            f'<td style="{TD}text-align:{align};{extra}{color}">{val}</td>'
+            for val, align, color in cells
         ) + "</tr>")
 
     table_style = "border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:12px;"
@@ -403,6 +421,10 @@ def save_excel(df, detail, report_date, mtd_start, now):
                 cell.number_format = "0%" if f in (CAPTIVE_PCT, COMM_PCT) else "#,##0"
             if is_total:
                 cell.font, cell.fill = bold, head_fill
+            if f == COMM_PCT:
+                bg, fg = comm_pct_colors(r[COMM_PCT])
+                cell.fill = PatternFill(start_color=bg, end_color=bg, fill_type="solid")
+                cell.font = Font(bold=is_total, color=fg)
 
     ws.column_dimensions["A"].width = 38
     for c in range(2, ncols + 1):
