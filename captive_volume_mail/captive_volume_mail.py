@@ -14,7 +14,8 @@ left out rather than ABS()-ed in (that would triple the volume).
 Columns: Captive plants | Captive Volume (Today, MTD) |
          Comm. Volume (Today, MTD, Daily Avg) | MTD Volume | Captive vol % | Comm. vol %
 ("Today" reads "Yesterday" when CAPTIVE_REPORT_DAY=yesterday.) All numbers are whole numbers;
-Daily Avg = Comm. MTD / days in the MTD window (day of month of the report date, report day included).
+Daily Avg = Comm. MTD / full days passed in the month. With CAPTIVE_REPORT_DAY=today, today is
+not counted (divide by 5 on the 6th; on the 1st divide by 1); with yesterday, yesterday is counted.
 Total, MTD Volume and the % columns are worked out from the rounded plant figures.
 MTD Volume = Captive MTD + Comm. MTD; both % columns are shares of MTD Volume.
 Plants are listed by Comm. vol % (highest first, Total last), and the Comm. vol % cell is
@@ -512,7 +513,10 @@ def main():
 
     conn = config.oracle_connect()
     try:
-        df, detail = build_report(conn, mtd_start, day_start, day_end, report_date.day)
+        # full days only: in "today" mode today is still running, so it isn't counted
+        # (on the 1st that would be 0 days, so divide by 1 instead)
+        days_in_mtd = report_date.day - (1 if REPORT_DAY == "today" else 0)
+        df, detail = build_report(conn, mtd_start, day_start, day_end, max(days_in_mtd, 1))
     finally:
         conn.close()
 
