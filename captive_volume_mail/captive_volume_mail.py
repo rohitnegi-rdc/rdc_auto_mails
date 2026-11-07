@@ -12,9 +12,9 @@ rows (type 52) under the same source type are staging moves that net to zero, so
 left out rather than ABS()-ed in (that would triple the volume).
 
 Columns: Captive plants | Captive Volume (Today, MTD) |
-         Comm. Volume (Today, MTD, Daily Avg) | MTD Volume | Captive vol % | Comm. vol %
+         Comm. Volume (Today, MTD) | MTD Volume | Daily Avg | Captive vol % | Comm. vol %
 ("Today" reads "Yesterday" when CAPTIVE_REPORT_DAY=yesterday.) All numbers are whole numbers;
-Daily Avg = Comm. MTD / full days passed in the month. With CAPTIVE_REPORT_DAY=today, today is
+Daily Avg = MTD Volume (captive + comm.) / full days passed in the month. With CAPTIVE_REPORT_DAY=today, today is
 not counted (divide by 5 on the 6th; on the 1st divide by 1); with yesterday, yesterday is counted.
 Total, MTD Volume and the % columns are worked out from the rounded plant figures.
 MTD Volume = Captive MTD + Comm. MTD; both % columns are shares of MTD Volume.
@@ -184,8 +184,7 @@ COMM_PCT = "Comm. Vol %"
 # sub-columns under the two volume groups
 CAPTIVE_TODAY, CAPTIVE_MTD = f"Captive {TODAY}", "Captive MTD"
 COMM_TODAY, COMM_MTD = f"Comm. {TODAY}", "Comm. MTD"
-DAILY_AVG = "Daily Avg"
-COMM_AVG = "Comm. Daily Avg"
+DAILY_AVG = "Daily Avg (cum)"
 DETAIL_DAY, DETAIL_MTD = f"{TODAY} (cum)", "MTD (cum)"
 
 
@@ -271,8 +270,8 @@ def build_report(conn, mtd_start, day_start, day_end, days_in_mtd):
                                     COMM_TODAY, COMM_MTD]},
     }])], ignore_index=True)
 
-    df[COMM_AVG] = (df[COMM_MTD] / days_in_mtd).map(round_int)
     df[MTD_COL] = df[CAPTIVE_MTD] + df[COMM_MTD]
+    df[DAILY_AVG] = (df[MTD_COL] / days_in_mtd).map(round_int)
     total = df[MTD_COL].where(df[MTD_COL] != 0)
     df[CAPTIVE_PCT] = (df[CAPTIVE_MTD] / total * 100).fillna(0).map(round_int)
     df[COMM_PCT] = (df[COMM_MTD] / total * 100).fillna(0).map(round_int)
@@ -325,12 +324,13 @@ def df_to_html(df: pd.DataFrame) -> str:
     head1 = (
         f'<th rowspan="2" style="{TH}">{PLANT_COL}</th>'
         f'<th colspan="2" style="{TH}">{CAPTIVE_GRP}</th>'
-        f'<th colspan="3" style="{TH}">{COMM_GRP}</th>'
+        f'<th colspan="2" style="{TH}">{COMM_GRP}</th>'
         f'<th rowspan="2" style="{TH}">{MTD_COL}</th>'
+        f'<th rowspan="2" style="{TH}">{DAILY_AVG}</th>'
         f'<th rowspan="2" style="{TH}">{CAPTIVE_PCT}</th>'
         f'<th rowspan="2" style="{TH}">{COMM_PCT}</th>'
     )
-    head2 = "".join(f'<th style="{TH}">{s}</th>' for s in [TODAY, MTD, TODAY, MTD, DAILY_AVG])
+    head2 = "".join(f'<th style="{TH}">{s}</th>' for s in [TODAY, MTD, TODAY, MTD])
 
     body = []
     for _, r in df.iterrows():
@@ -343,8 +343,8 @@ def df_to_html(df: pd.DataFrame) -> str:
             (fmt_vol(r[CAPTIVE_MTD]), "right", ""),
             (fmt_vol(r[COMM_TODAY]), "right", ""),
             (fmt_vol(r[COMM_MTD]), "right", ""),
-            (fmt_vol(r[COMM_AVG]), "right", ""),
             (fmt_vol(r[MTD_COL]), "right", ""),
+            (fmt_vol(r[DAILY_AVG]), "right", ""),
             (fmt_pct(r[CAPTIVE_PCT]), "right", ""),
             (fmt_pct(r[COMM_PCT]), "right", f"background-color:#{bg};color:#{fg};"),
         ]
@@ -364,8 +364,8 @@ def df_to_plain(df: pd.DataFrame) -> str:
         lines.append(
             f"{r[PLANT_COL]}: "
             f"captive {fmt_vol(r[CAPTIVE_TODAY])} {TODAY.lower()} / {fmt_vol(r[CAPTIVE_MTD])} MTD | "
-            f"comm. {fmt_vol(r[COMM_TODAY])} {TODAY.lower()} / {fmt_vol(r[COMM_MTD])} MTD / {fmt_vol(r[COMM_AVG])} daily avg | "
-            f"MTD {fmt_vol(r[MTD_COL])} | captive {fmt_pct(r[CAPTIVE_PCT])}, comm. {fmt_pct(r[COMM_PCT])}"
+            f"comm. {fmt_vol(r[COMM_TODAY])} {TODAY.lower()} / {fmt_vol(r[COMM_MTD])} MTD | "
+            f"MTD {fmt_vol(r[MTD_COL])} | daily avg {fmt_vol(r[DAILY_AVG])} | captive {fmt_pct(r[CAPTIVE_PCT])}, comm. {fmt_pct(r[COMM_PCT])}"
         )
     return "\n".join(lines)
 
@@ -395,7 +395,7 @@ def save_excel(df, detail, report_date, mtd_start, now):
 
     # Header rows 3-4: single columns span both rows; the two volume groups split into Today / MTD
     groups = [(PLANT_COL, None), (CAPTIVE_GRP, [TODAY, MTD]),
-              (COMM_GRP, [TODAY, MTD, DAILY_AVG]), (MTD_COL, None), (CAPTIVE_PCT, None), (COMM_PCT, None)]
+              (COMM_GRP, [TODAY, MTD]), (MTD_COL, None), (DAILY_AVG, None), (CAPTIVE_PCT, None), (COMM_PCT, None)]
     col = 1
     for title, subs in groups:
         ws.cell(row=3, column=col, value=title)
@@ -413,8 +413,8 @@ def save_excel(df, detail, report_date, mtd_start, now):
             cell = ws.cell(row=r, column=c)
             cell.font, cell.fill, cell.border, cell.alignment = bold, head_fill, border, center
 
-    fields = [PLANT_COL, CAPTIVE_TODAY, CAPTIVE_MTD, COMM_TODAY, COMM_MTD, COMM_AVG,
-              MTD_COL, CAPTIVE_PCT, COMM_PCT]
+    fields = [PLANT_COL, CAPTIVE_TODAY, CAPTIVE_MTD, COMM_TODAY, COMM_MTD,
+              MTD_COL, DAILY_AVG, CAPTIVE_PCT, COMM_PCT]
     for i, (_, r) in enumerate(df.iterrows(), start=5):
         is_total = r[PLANT_COL] == "Total"
         for c, f in enumerate(fields, start=1):
