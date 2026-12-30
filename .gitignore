@@ -20,5 +20,7 @@ env/
 # Local/data files
 *.csv
 *.xlsx
+!ultrafine_mail/data/*.csv
+!ultrafine_mail/data/*.xlsx
 ~$*
 old files/

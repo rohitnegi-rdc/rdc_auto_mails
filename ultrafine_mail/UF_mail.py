@@ -1,46 +1,36 @@
 
 """
 PAN India Ultrafine Consumption Report: [Start Date] to [End Date]
-- Removes plants where production_qty = 0
-- Consumption + Onhand converted to MT (assumes base qty is KG, ÷1000)
-- Attachment (Excel): uses your earlier rounding logic (mt_round): <1 -> 1 decimal else integer-ish
-- Mail body table: display rule:
-    - 0 shows as "0" (not "0.0")
-    - if abs(value) < 1 and value != 0 -> 1 decimal
-    - else -> nearest integer
-Constraint-first highlighting (cell-level; only ONE red field per plant, priority order):
-1) Total Ultrafine Onhand (MT) < 1 => that cell RED
-2) Consumption (kg/m³) < 1         => that cell RED
-3) Onhand Days < 7 OR > 30         => that cell RED
-Only if no red exists for that plant:
-- Consumption (kg/m³) < 3  => BLUE (ratio cell)
-- Consumption (kg/m³) >= 3 => GREEN (ratio cell)
-No "Focus" column anywhere (not in email, not in excel).
-Helper columns (_focus_priority/_red_*) exist only for coloring/sorting and are hidden in Excel and excluded from email table.
-NEW:
-1) Adds Business Manager + Plant Incharge columns (from CSV mapping) into attachment + mail.
-2) If run on 1st of the month → sends LAST MONTH (full month). Else → MTD till end of yesterday.
-3) CAPTIVE PLANT RULE: The plants listed in CAPTIVE_PLANT_CODES are excluded from the main
-   tracker (both mail table and Excel "Report" tab) unless their consumption for the period
-   is above 0 kg. Captive plants with zero consumption are moved to a separate Excel tab
-   ("Excluded Captive Plants") instead of appearing in the tracker.
+
+    python ultrafine_mail/UF_mail.py               builds the report and mails it (test or prod, see config.py)
+    python ultrafine_mail/UF_mail.py --save-only   writes the email (HTML) and the Excel to output/ultrafine, no mail
+
+- Run on the 1st of the month -> LAST MONTH (full month). Else -> MTD till end of yesterday.
+- Plants with no production in the period are left out.
+- Consumption and onhand are converted from KG to MT and rounded by mt_round (<1 -> 1 decimal, else whole).
+- CAPTIVE PLANT RULE: plants in CAPTIVE_PLANT_CODES appear only if they consumed ultrafine in the period;
+  the others are listed on the "Excluded Captive Plants" sheet.
+- PM, BM and ATM come from the RDC HR master (uf_people.py), or its last saved copy if it is down.
+- Layout, status and remarks: uf_report.py. Cut-offs, area order and confirmed exceptions: uf_settings.py.
+- Editable data in ultrafine_mail/data: plant areas, BM/PM mapping, silo and godown capacity.
 """
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # shared settings (.env at repo root)
+import uf_people
+import uf_report
+import uf_settings as cfg
 
+import csv
 import os
-import traceback
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 from email.message import EmailMessage
-from openpyxl import load_workbook
-from openpyxl.styles import PatternFill
 
 # ----------------------------
-# CONFIG - Oracle/SMTP/recipients/contacts sheet come from .env (see config.py)
+# CONFIG - Oracle/SMTP/recipients/HR master access come from .env (see config.py)
 # ----------------------------
 JOB = "ultrafine"
 TZ = ZoneInfo(config.env("TIMEZONE", "Asia/Kolkata"))
@@ -74,16 +64,9 @@ CAPTIVE_PLANT_CODES = {
     "TA2",  # Talcher-BHEL
 }
 
-# Contacts mapping: Google Sheet keyed by Location Code, read with the shared service account.
-# Needs the header columns: Location Code, Business Manager, Plant Incharge (others are ignored).
-CONTACTS_SHEET_ID  = config.env("ULTRAFINE_CONTACTS_SHEET_ID", required=True)
-CONTACTS_SHEET_TAB = config.env("ULTRAFINE_CONTACTS_SHEET_TAB", "")        # blank -> resolve by gid
-CONTACTS_SHEET_GID = int(config.env("ULTRAFINE_CONTACTS_SHEET_GID", "0"))  # the #gid= of the tab
-
 # thresholds
 ONHAND_RED_LT_MT = 6.0
 RATIO_RED_LT = 1.0
-RATIO_BLUE_LT = 3.0
 DAYS_RED_LT = 7
 DAYS_RED_GT = 30
 DAYS_FALLBACK = 1000
@@ -106,38 +89,6 @@ def get_reporting_window():
     start_dt = datetime.combine(now.replace(day=1).date(), time.min, tzinfo=TZ)
     end_dt = datetime.combine(now.date(), time.min, tzinfo=TZ)  # today 00:00 exclusive
     return start_dt, end_dt, now, "MTD"
-
-# ----------------------------
-# Contacts loader
-# ----------------------------
-CONTACT_COLS = ["Location Code", "Business Manager", "Plant Incharge"]
-
-def load_contacts_sheet() -> pd.DataFrame:
-    """
-    Loads the contacts mapping keyed by Location Code from the Google Sheet.
-    The header row is found by its 'Location Code' cell (within the first 15 rows).
-    """
-    cols = CONTACT_COLS
-    rows = config.read_sheet(CONTACTS_SHEET_ID, CONTACTS_SHEET_TAB, CONTACTS_SHEET_GID)
-    hdr_i = next((i for i, r in enumerate(rows[:15])
-                  if any(str(c).strip().lower() == "location code" for c in r)), None)
-    if hdr_i is None:
-        raise ValueError("No header row containing 'Location Code' in the first 15 rows "
-                         "of the contacts sheet")
-    header = [str(c).strip() for c in rows[hdr_i]]
-    w = len(header)
-    body = [(r + [""] * w)[:w] for r in rows[hdr_i + 1:]]   # Sheets clips trailing blanks
-    df = pd.DataFrame(body, columns=header)
-    # Ensure expected columns exist
-    for c in cols:
-        if c not in df.columns:
-            df[c] = ""
-    df["Location Code"] = df["Location Code"].astype(str).str.strip()
-    for c in ["Business Manager", "Plant Incharge"]:
-        df[c] = df[c].fillna("").astype(str).str.strip()
-    # Avoid duplicate org rows if file has duplicates
-    df = df.drop_duplicates(subset=["Location Code"], keep="last")
-    return df[cols]
 
 # ----------------------------
 # SQL helpers
@@ -204,26 +155,10 @@ def classify_priority_and_flags(total_onhand_mt: float, ratio: float, onhand_day
     return 3, flags
 
 # ----------------------------
-# Build Report
+# Consumption by plant and item (txn type 35)
 # ----------------------------
-def build_report(conn, start_dt, end_dt):
-    start_naive = start_dt.replace(tzinfo=None)
-    end_naive = end_dt.replace(tzinfo=None)
+def fetch_consumption(conn, start_dt, end_dt):
     in_clause, item_binds = make_in_clause_binds("it", ITEM_CODES)
-
-    # Base org list
-    org_q = """
-    SELECT
-      ood.organization_id   AS ORG_ID,
-      ood.organization_code AS "Location Code",
-      ood.organization_name AS "Location Name"
-    FROM apps.org_organization_definitions ood
-    JOIN apps.mtl_parameters mp
-      ON mp.organization_id = ood.organization_id
-    ORDER BY ood.organization_code
-    """
-
-    # Consumption MTD/LM (txn type 35)
     cons_q = f"""
     SELECT
       ood.organization_code AS "Location Code",
@@ -250,6 +185,38 @@ def build_report(conn, start_dt, end_dt):
       ood.organization_code,
       ood.organization_name,
       mtl.segment1
+    """
+    return fetch_df(conn, cons_q, {
+        "start_dt": start_dt.replace(tzinfo=None), "end_dt": end_dt.replace(tzinfo=None), **item_binds})
+
+def used_in_past_months(conn, start_dt, months):
+    """Codes of plants with consumption in any of the full months before start_dt."""
+    used, end = set(), start_dt
+    for _ in range(months):
+        start = (end - timedelta(days=1)).replace(day=1)
+        kg = fetch_consumption(conn, start, end).groupby("Location Code")["CONS_QTY"].sum()
+        used |= {code.strip().upper() for code, qty in kg.items() if mt_round(float(qty) / 1000.0)}
+        end = start
+    return used
+
+# ----------------------------
+# Build Report
+# ----------------------------
+def build_report(conn, start_dt, end_dt):
+    start_naive = start_dt.replace(tzinfo=None)
+    end_naive = end_dt.replace(tzinfo=None)
+    in_clause, item_binds = make_in_clause_binds("it", ITEM_CODES)
+
+    # Base org list
+    org_q = """
+    SELECT
+      ood.organization_id   AS ORG_ID,
+      ood.organization_code AS "Location Code",
+      ood.organization_name AS "Location Name"
+    FROM apps.org_organization_definitions ood
+    JOIN apps.mtl_parameters mp
+      ON mp.organization_id = ood.organization_id
+    ORDER BY ood.organization_code
     """
 
     # Production (same window)
@@ -295,21 +262,7 @@ def build_report(conn, start_dt, end_dt):
 
     df_orgs = fetch_df(conn, org_q)
 
-    # Merge contact mapping (BM / PIC) into org master
-    try:
-        df_contacts = load_contacts_sheet()
-        print(f"Plant contacts: {len(df_contacts)} locations read from the Google Sheet")
-    except Exception:
-        # the report still goes out; the BM / PIC columns are just blank
-        print("ERROR: could not read the plant contacts Google Sheet; "
-              "Business Manager / Plant Incharge will be blank.\n" + traceback.format_exc())
-        df_contacts = pd.DataFrame(columns=CONTACT_COLS)
-    df_orgs = df_orgs.merge(df_contacts, on="Location Code", how="left")
-    for c in ["Business Manager", "Plant Incharge"]:
-        if c in df_orgs.columns:
-            df_orgs[c] = df_orgs[c].fillna("")
-
-    df_cons = fetch_df(conn, cons_q, {**binds_common, **item_binds})
+    df_cons = fetch_consumption(conn, start_dt, end_dt)
     df_prod = fetch_df(conn, prod_q, binds_common)
     df_oh   = fetch_df(conn, onhand_q, item_binds)
 
@@ -352,7 +305,7 @@ def build_report(conn, start_dt, end_dt):
         oh_cols.append(o_new)
 
     # Merge from org master (keeps 0-data orgs initially)
-    base_cols = ["Location Code", "Location Name", "Business Manager", "Plant Incharge"]
+    base_cols = ["Location Code", "Location Name"]
     final = (
         df_orgs[base_cols]
         .merge(cons_wide[["Location Code", "Location Name"] + cons_cols],
@@ -364,7 +317,7 @@ def build_report(conn, start_dt, end_dt):
 
     # Fill numeric nulls
     for col in final.columns:
-        if col not in ["Location Code", "Location Name", "Business Manager", "Plant Incharge"]:
+        if col not in base_cols:
             final[col] = final[col].fillna(0)
 
     # Remove plants with production = 0
@@ -393,8 +346,8 @@ def build_report(conn, start_dt, end_dt):
 
     excluded_captive = final.loc[
         excluded_mask,
-        ["Location Code", "Location Name", "Business Manager", "Plant Incharge",
-         "production_qty", "Total Ultrafine Consumption (MT)", "Total Ultrafine Onhand (MT)"]
+        ["Location Code", "Location Name", "production_qty",
+         "Total Ultrafine Consumption (MT)", "Total Ultrafine Onhand (MT)"]
     ].copy()
     excluded_captive["Total Ultrafine Consumption (MT)"] = excluded_captive["Total Ultrafine Consumption (MT)"].apply(mt_round)
     excluded_captive["Total Ultrafine Onhand (MT)"] = excluded_captive["Total Ultrafine Onhand (MT)"].apply(mt_round)
@@ -439,7 +392,7 @@ def build_report(conn, start_dt, end_dt):
 
     # Column order (NO Focus column)
     ordered_cols = (
-        ["Location Code", "Location Name", "Business Manager", "Plant Incharge"]
+        base_cols
         + cons_cols
         + ["Total Ultrafine Consumption (MT)", "production_qty", ratio_col]
         + oh_cols
@@ -451,224 +404,56 @@ def build_report(conn, start_dt, end_dt):
     return final, ratio_col, excluded_captive
 
 # ----------------------------
-# Excel coloring: only the ONE constraint cell red, else ratio blue/green
+# New-format report: names, capacity, status, remarks
 # ----------------------------
-def _to_bool(v) -> bool:
-    """More robust bool parsing for Excel cell values."""
-    if v is None:
-        return False
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return v != 0
-    s = str(v).strip().lower()
-    if s in ("true", "t", "yes", "y", "1"):
-        return True
-    if s in ("false", "f", "no", "n", "0", ""):
-        return False
-    # fallback: python truthiness
-    return bool(v)
+def prepare(df, ratio_col, excluded_captive, used_before):
+    """Returns (plants, excluded captive rows with a header, note on the names)."""
+    area_by_code = uf_report.load_areas()
+    plants = uf_report.load_plants(df, ratio_col, area_by_code)
+    captive = [{"code": r[0].strip().upper(), "name": r[1], "area": area_by_code.get(r[0].strip().upper(), ""), "qty": r[2:]}
+               for r in excluded_captive.itertuples(index=False, name=None)]
 
-def apply_excel_focus_colors(xlsx_path: str, sheet_name: str, ratio_col_name: str):
-    wb = load_workbook(xlsx_path)
-    ws = wb[sheet_name]
+    people, source, as_of = uf_people.get_people(config.output_dir(JOB) / "people.json")
+    print("Names from:", source)
+    unmatched = uf_people.assign(plants + captive, people, uf_people.load_mapping())
+    note = ("" if source == uf_people.LIVE
+            else f"PM, BM and ATM names are from the RDC HR master as of {as_of:%d-%b-%Y}, with later corrections." if people
+            else "PM, BM and ATM names are awaited from the RDC HR master.")
+    with open(config.output_dir(JOB) / "unmatched_people.csv", "w", encoding="utf-8-sig", newline="") as fh:
+        csv.writer(fh).writerows([("plant_code", "plant", "area", "role", "name", "reason"), *unmatched])
+    for code, name, area, role, who, why in unmatched:
+        print(f"UNMATCHED {role:<3} {code} {name}: {who + ' ' if who else ''}{why}")
 
-    headers = {ws.cell(row=1, column=c).value: c for c in range(1, ws.max_column + 1)}
-    ratio_c = headers.get(ratio_col_name)
-    onhand_c = headers.get("Total Ultrafine Onhand (MT)")
-    days_c = headers.get("Onhand Days")
-    red_onhand_flag_c = headers.get("_red_onhand")
-    red_ratio_flag_c = headers.get("_red_ratio")
-    red_days_flag_c = headers.get("_red_days")
-
-    fill_red = PatternFill(start_color="E6B8B7", end_color="E6B8B7", fill_type="solid")
-    fill_blue = PatternFill(start_color="F0CC00", end_color="F0CC00", fill_type="solid")
-    fill_green = PatternFill(start_color="00B050", end_color="00B050", fill_type="solid")
-
-    for r in range(2, ws.max_row + 1):
-        red_onhand = _to_bool(ws.cell(row=r, column=red_onhand_flag_c).value) if red_onhand_flag_c else False
-        red_ratio  = _to_bool(ws.cell(row=r, column=red_ratio_flag_c).value) if red_ratio_flag_c else False
-        red_days   = _to_bool(ws.cell(row=r, column=red_days_flag_c).value) if red_days_flag_c else False
-        any_red = red_onhand or red_ratio or red_days
-
-        # Red the first constraint cell (flags mutually exclusive by design)
-        if red_onhand and onhand_c:
-            ws.cell(row=r, column=onhand_c).fill = fill_red
-        elif red_ratio and ratio_c:
-            ws.cell(row=r, column=ratio_c).fill = fill_red
-        elif red_days and days_c:
-            ws.cell(row=r, column=days_c).fill = fill_red
-
-        # Blue/Green only if no red anywhere for that plant (ratio only)
-        if (not any_red) and ratio_c:
-            try:
-                val = float(ws.cell(row=r, column=ratio_c).value or 0)
-            except Exception:
-                val = 0.0
-            ws.cell(row=r, column=ratio_c).fill = fill_blue if val < RATIO_BLUE_LT else fill_green
-
-    # Hide helper columns
-    for col_name in ["_focus_priority", "_red_onhand", "_red_ratio", "_red_days"]:
-        cidx = headers.get(col_name)
-        if cidx:
-            ws.column_dimensions[ws.cell(row=1, column=cidx).column_letter].hidden = True
-
-    wb.save(xlsx_path)
-    wb.close()
-
-# ----------------------------
-# Mail-body HTML table with INLINE styles + your display formatting
-# ----------------------------
-def df_to_focus_html_inline(df: pd.DataFrame, ratio_col: str) -> str:
-    """
-    Mail display rule:
-      - if value == 0 -> "0"
-      - elif abs(value) < 1 -> 1 decimal
-      - else -> nearest integer
-    This is ONLY for mail display (attachment remains as df values).
-    """
-    hidden = {"_focus_priority", "_red_onhand", "_red_ratio", "_red_days"}
-    cols = [c for c in df.columns if c not in hidden]
-    text_cols = ["Location Code", "Location Name", "Business Manager", "Plant Incharge"]
-
-    def fmt_mail(val, col_name: str) -> str:
-        # text columns
-        if col_name in text_cols:
-            return "" if val is None else str(val)
-        # numeric-ish
-        try:
-            x = float(val)
-        except Exception:
-            return "" if val is None else str(val)
-        # show 0 as "0"
-        if x == 0:
-            return "0"
-        # days + production should be integer
-        if col_name in ["Onhand Days", "production_qty"]:
-            return str(int(round(x)))
-        # your mail rule
-        if abs(x) < 1:
-            return f"{round(x, 1):.1f}"
-        return str(int(round(x)))
-
-    def td(val, left=False, bg=None):
-        style = "border:1px solid #999;padding:6px 8px;"
-        style += "text-align:left;" if left else "text-align:right;"
-        if bg:
-            style += f"background-color:{bg};"
-        return f'<td style="{style}">{val}</td>'
-
-    th_style = "border:1px solid #999;padding:6px 8px;background-color:#f2f2f2;text-align:center;"
-    header = "<tr>" + "".join([f'<th style="{th_style}">{c}</th>' for c in cols]) + "</tr>"
-
-    rows = []
-    for _, r in df.iterrows():
-        red_onhand = bool(r.get("_red_onhand", False))
-        red_ratio  = bool(r.get("_red_ratio", False))
-        red_days   = bool(r.get("_red_days", False))
-        any_red = red_onhand or red_ratio or red_days
-
-        # Ratio bg
-        ratio_bg = None
-        if any_red:
-            if red_ratio:
-                ratio_bg = "#E6B8B7"
-        else:
-            try:
-                rv = float(r.get(ratio_col, 0) or 0)
-            except Exception:
-                rv = 0.0
-            ratio_bg = "#F0CC00" if rv < RATIO_BLUE_LT else "#00B050"
-
-        tds = []
-        for c in cols:
-            left = c in text_cols
-            bg = None
-            # Only the first constraint cell is red (flags are mutually exclusive)
-            if c == "Total Ultrafine Onhand (MT)" and red_onhand:
-                bg = "#E6B8B7"
-            elif c == ratio_col and ratio_bg:
-                bg = ratio_bg
-            elif c == "Onhand Days" and red_days:
-                bg = "#E6B8B7"
-            display_val = fmt_mail(r.get(c, ""), c)
-            tds.append(td(display_val, left=left, bg=bg))
-        rows.append("<tr>" + "".join(tds) + "</tr>")
-
-    table_style = "border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:12px;"
-    return f'<table style="{table_style}">{header}{"".join(rows)}</table>'
-
-# ----------------------------
-# Save Excel
-# ----------------------------
-def save_excel(df, excluded_captive, start_dt, end_dt, now, mode: str):
-    month_tag = now.strftime("%b-%Y")
-    run_tag = now.strftime("%d-%b-%Y")
-    filename = str(config.output_dir(JOB) / f"Ultrafine_Consumption_PAN_India_{mode}_{month_tag}_asof_{run_tag}.xlsx")
-
-    # end_dt is exclusive; display end date is end_dt-1 day
-    end_display_dt = (end_dt - timedelta(days=1)).date()
-
-    meta = pd.DataFrame([{
-        "Report Mode": mode,
-        "Report Window Start": start_dt.strftime("%d-%b-%Y"),
-        "Report Window End": end_display_dt.strftime("%d-%b-%Y"),
-        "Generated At": now.strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "Onhand Note": "Onhand is current snapshot at script runtime (not historical).",
-        "Units": "Consumption/Onhand shown in MT (assumes base qty is KG, converted by ÷1000). Ratio is kg/m³."
-    }])
-
-    with pd.ExcelWriter(filename, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Report", index=False)
-        meta.to_excel(writer, sheet_name="Meta", index=False)
-        # Excel sheet names are capped at 31 chars, so this is a shortened
-        # version of "List of captive plants excluded from the tracker".
-        excluded_captive.to_excel(writer, sheet_name="Excluded Captive Plants", index=False)
-
-    return filename, end_display_dt
+    capacity = uf_report.load_silos()
+    for p in plants:
+        uf_report.classify(p)
+        p["remark"] = uf_report.remark(p, p["code"] in used_before)
+        p["silo"] = capacity.get(p["code"], uf_report.TO_VERIFY)
+        p["area"] = cfg.AREA_GROUPS.get(p["area"], p["area"])
+    for what, codes in (("area", [p["code"] for p in plants if p["area"] == uf_report.NOT_MAPPED]),
+                        ("storage capacity", [p["code"] for p in plants if p["silo"] == uf_report.TO_VERIFY])):
+        if codes:
+            print(f"WARNING: no {what} in ultrafine_mail/data for: {', '.join(codes)}")
+    whole = lambda x: int(x) if x == int(x) else float(x)
+    excluded = [("Plant code", "Plant", "BM", "PM", "Production", "Consumption", "Onhand")]
+    excluded += [(c["code"], c["name"], c["BM"], c["PM"], *map(whole, c["qty"])) for c in captive]
+    return plants, excluded, note
 
 # ----------------------------
 # Email
 # ----------------------------
-def send_email(attachment_path, start_dt, end_display_dt, total_pan_india_mt, df, ratio_col, excluded_captive_count=0):
-    start_str = start_dt.strftime("%d-%b-%Y")
-    end_str = end_display_dt.strftime("%d-%b-%Y")
+def send_email(attachment_path, html, start_str, end_str, total_pan_india_mt, excluded_captive_count=0):
     subject = f"{config.subject_prefix(JOB)}PAN India Ultrafine Consumption Report: {start_str} to {end_str}"
-
-    # Mail wants earlier summary line + total (keep mt_round style for total)
-    total_pan_india_mt_disp = int(mt_round(total_pan_india_mt))
-
-    captive_note_plain = ""
-    captive_note_html = ""
-    if excluded_captive_count > 0:
-        captive_note_plain = (
-            f"\nNote: {excluded_captive_count} captive plant(s) with zero consumption this period "
-            f"are excluded from the tracker (see 'Excluded Captive Plants' tab in the attachment).\n"
-        )
-        captive_note_html = (
-            f'<p style="color:#555;">Note: {excluded_captive_count} captive plant(s) with zero '
-            f"consumption this period are excluded from the tracker "
-            f"(see <b>'Excluded Captive Plants'</b> tab in the attachment).</p>"
-        )
-
+    captive_note = (
+        f"\nNote: {excluded_captive_count} captive plant(s) with zero consumption this period "
+        f"are excluded from the tracker (see 'Excluded Captive Plants' tab in the attachment).\n"
+    ) if excluded_captive_count else ""
     plain = (
         f"Ultrafine Consumption Report for the period {start_str} to {end_str} is shared.\n\n"
-        f"Total Ultrafine Consumption (in MT) :- {total_pan_india_mt_disp}\n"
-        f"{captive_note_plain}\n"
+        f"Total Ultrafine Consumption (in MT) :- {int(mt_round(total_pan_india_mt))}\n"
+        f"{captive_note}\n"
         f"Please refer to the attached Excel if you cannot view the table formatting in email.\n"
     )
-
-    table_html = df_to_focus_html_inline(df, ratio_col)
-    html = f"""
-    <html>
-      <body style="font-family:Calibri,Arial,sans-serif;font-size:12px;">
-        <p>Ultrafine Consumption Report for the period <b>{start_str}</b> to <b>{end_str}</b> is shared below.</p>
-        <p><b>Total Ultrafine Consumption (in MT) :- {total_pan_india_mt_disp}</b></p>
-        {captive_note_html}
-        {table_html}
-      </body>
-    </html>
-    """
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -696,7 +481,7 @@ def send_email(attachment_path, start_dt, end_display_dt, total_pan_india_mt, df
 # ----------------------------
 # Main
 # ----------------------------
-def main():
+def main(save_only=False):
     print("RUNNING:", __file__)
     start_dt, end_dt, now, mode = get_reporting_window()
     if end_dt <= start_dt:
@@ -706,24 +491,42 @@ def main():
     conn = config.oracle_connect()
     try:
         df, ratio_col, excluded_captive = build_report(conn, start_dt, end_dt)
+        used_before = used_in_past_months(conn, start_dt, cfg.HISTORY_MONTHS)
     finally:
         conn.close()
+    if df.empty:
+        sys.exit("NOT SENT: no plant has production in this period.")
 
+    plants, excluded, note = prepare(df, ratio_col, excluded_captive, used_before)
+    areas, pan = uf_report.by_area(plants), uf_report.totals(plants)
+    problems = uf_report.verify(plants, areas)
+
+    start_str = start_dt.strftime("%d-%b-%Y")
+    end_str = (end_dt - timedelta(days=1)).strftime("%d-%b-%Y")   # end_dt is exclusive
+    meta = {"Report Mode": mode, "Report Window Start": start_str, "Report Window End": end_str,
+            "Generated At": now.strftime("%Y-%m-%d %H:%M:%S %Z")}
+    stem = f"Ultrafine_Consumption_PAN_India_{mode}_{now:%b-%Y}_asof_{now:%d-%b-%Y}"
+    xlsx = config.output_dir(JOB) / f"{stem}.xlsx"
+    html = uf_report.html_report(areas, pan, meta, excluded, note)
+    (config.output_dir(JOB) / f"{stem}.html").write_text(html, encoding="utf-8")
+    uf_report.excel_report(areas, pan, meta, excluded, note, xlsx)
+
+    size = len(html.encode("utf-8"))
+    print(f"HTML size: {size:,} bytes (limit {cfg.MAX_HTML_BYTES:,})")
+    if size > cfg.MAX_HTML_BYTES:
+        print("WARNING: the email is over the size limit; Gmail may cut it off.")
     total_pan_india_mt = float(df["Total Ultrafine Consumption (MT)"].sum())
-    xlsx, end_display_dt = save_excel(df, excluded_captive, start_dt, end_dt, now, mode)
-
-    # Apply Excel coloring + hide helper cols (Report tab only)
-    apply_excel_focus_colors(xlsx, "Report", ratio_col)
-
-    # Send mail with HTML table (no Focus column) + attachment
-    send_email(
-        xlsx, start_dt, end_display_dt, total_pan_india_mt, df, ratio_col,
-        excluded_captive_count=len(excluded_captive),
-    )
-
-    print(f"Sent [{config.mode(JOB)}] to {', '.join(MAIL_TO + MAIL_CC)}: {xlsx}")
-    print(f"PAN India Total (MT): {mt_round(total_pan_india_mt)}")
+    print(f"PAN India: {pan['plants']} plants, {pan['cons']} MT consumed, {pan['onhand']} MT onhand, {pan['ratio']:.2f} kg/m3")
     print(f"Captive plants excluded (zero consumption): {len(excluded_captive)}")
+    if problems:
+        sys.exit(f"NOT SENT, checks failed: {'; '.join(problems)}. Files: {xlsx}")
+    if save_only:
+        print(f"Saved, no mail sent: {xlsx}")
+        return
+    send_email(xlsx, html, start_str, end_str, total_pan_india_mt, len(excluded_captive))
+    print(f"Sent [{config.mode(JOB)}] to {', '.join(MAIL_TO + MAIL_CC)}: {xlsx}")
 
 if __name__ == "__main__":
-    main()
+    if set(sys.argv[1:]) - {"--save-only"}:
+        sys.exit(__doc__)
+    main(save_only="--save-only" in sys.argv)
