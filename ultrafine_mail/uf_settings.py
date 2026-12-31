@@ -45,8 +45,8 @@ NOT_ASSIGNED = "Not assigned"
 NO_BM_AREAS = {"Hyderabad", "Andhra Pradesh", "Kerala", "Assam", "Aurangabad"}   # Aurangabad = Sambhaji Nagar
 PERSON_AREA = {"Sagar Anil Mane": "Gujarat"}                # HR has the wrong city (Bangalore)
 PERSON_PLANT = {"Aditya Sharma": "G11"}                     # HR has the wrong plant code (GU9); works at Manesar
-# HR still lists this PM at the plant; the PM in people_mapping.csv is shown instead (Ruchit Jain, 31-Dec-2026).
-HR_PM_REPLACED = {("DD1", "Anchal Kushwaha")}
+# HR (copy of 08-Dec-2026) lists these PMs at the plant; the PM in people_mapping.csv is shown instead (Ruchit Jain, 31-Dec-2026).
+HR_PM_REPLACED = {("DD1", "Anchal Kushwaha"), ("GJ2", "Johnson Gautam"), ("CH1", "Vigneshwaran C")}
 # Not in the HR copy of 08-Dec-2026. Remove a name once HR lists the person, or when they leave.
 NOT_IN_HR_BUT_SHOWN = {
     "Deepak Kumar Patra",
@@ -54,6 +54,7 @@ NOT_IN_HR_BUT_SHOWN = {
     "Rajan Mishra", "Rahul Gupta", "Md Alfaz Layek", "Abhilash M Nair", "Shagun Pathak", "Shashikant Jadhav",
     "Rakesh Sharma", "Shersingh", "Rajender Laxminarayana Siripuram", "Silambarasan T", "Vegi Naresh Kumar",
     "Awanit Kumar", "Subhadip Mukherjee", "Nikhil Chaturvedi",
+    "Abhijit Sanjay Pawar", "Pugazhenthi S",   # given on 31-Dec-2026
 }
 AREA_PEOPLE = {                                             # the one person for the whole area
     ("Coimbatore", "BM"): "Premkumar G",
