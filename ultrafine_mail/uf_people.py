@@ -1,7 +1,8 @@
 """PM, BM and ATM per plant, only from the RDC HR master (Zing HR), or its last saved copy if it is down.
 
 The mapping file says which HR person covers a plant; a name that is not in HR is ignored, unless it is
-in cfg.NOT_IN_HR_BUT_SHOWN. For a PM it is used only while HR lists nobody at that plant code.
+in cfg.NOT_IN_HR_BUT_SHOWN. For a PM it is used only while HR lists nobody at that plant code
+(a PM in cfg.HR_PM_REPLACED does not count).
 
 Only name, role, plant code and city are kept from Zing HR. The key is never printed or saved.
 Nothing is guessed: no match, or several people for one plant, gives "Not assigned" and is listed.
@@ -146,7 +147,8 @@ def assign(plants, people, mapping):
             if role == "BM" and p["area"] in cfg.NO_BM_AREAS:
                 p[role] = ""
                 continue
-            pool = [x for x in people if x["role"] == role]
+            pool = [x for x in people if x["role"] == role
+                    and not (role == "PM" and (p["code"], x["name"]) in cfg.HR_PM_REPLACED)]
             in_area = {x["name"] for x in pool if area(x).lower() == p["area"].lower()}
             chosen = cfg.AREA_PEOPLE.get((p["area"], role))
             if chosen in cfg.NOT_IN_HR_BUT_SHOWN or chosen in {x["name"] for x in pool}:

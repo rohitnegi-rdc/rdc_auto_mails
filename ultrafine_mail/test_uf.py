@@ -74,6 +74,13 @@ class Names(unittest.TestCase):
         people.assign(plants, [person("Aditya Sharma", "PM", "GU9", "NCR")], {})
         self.assertEqual([p["PM"] for p in plants], ["Aditya Sharma", "Not assigned"])
 
+    def test_dehradun_pm_replaces_the_one_in_hr(self):
+        given = {("DD1", "PM"): "Shersingh"}
+        for hr_pm, expected in (("Anchal Kushwaha", "Shersingh"), ("New Pm", "New Pm")):
+            plants = [plant("DD1", "Uttarakhand")]
+            people.assign(plants, [person(hr_pm, "PM", "DD1", "Uttarakhand")], given)
+            self.assertEqual(plants[0]["PM"], expected)
+
     def test_api_failure_uses_saved_names(self):
         def fail():
             raise RuntimeError("down")
