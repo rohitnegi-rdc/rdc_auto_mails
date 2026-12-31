@@ -9,6 +9,8 @@ Nothing is guessed: no match, or several people for one plant, gives "Not assign
 import csv
 import json
 import os
+import shutil
+import subprocess
 import urllib.parse
 import urllib.request
 from datetime import date
@@ -23,10 +25,24 @@ def _s(v):
     return " ".join(str(v or "").split())
 
 
+def location_area(location):
+    """Area for an HR location such as "MUM-Uran", or "" if it is not covered in uf_settings."""
+    code, _, place = _s(location).partition("-")
+    code, place = code.strip().upper(), place.strip().lower()
+    for (c, start), area in cfg.LOCATION_PLACES.items():
+        if c == code and place.startswith(start.lower()):
+            return area
+    return cfg.LOCATION_AREAS.get(code, "")
+
+
 def clean(employees):
-    """Keeps only name, role, plant code and city, and only PM, BM and ATM."""
+    """Keeps only name, role, plant code and city (the area, from the HR location), and only PM, BM and ATM."""
+    employees = list(employees)
+    for e in employees:
+        if _s(e.get("role")).upper() in ROLES and not _s(e.get("city")) and not location_area(e.get("location")):
+            print(f"HR LOCATION NOT KNOWN: {_s(e.get('role'))} {_s(e.get('employee_name'))}: '{_s(e.get('location'))}'")
     people = [{"name": _s(e.get("employee_name")), "role": _s(e.get("role")).upper(),
-               "plant_code": _s(e.get("plant_code")).upper(), "city": _s(e.get("city"))} for e in employees]
+               "plant_code": _s(e.get("plant_code")).upper(), "city": _s(e.get("city")) or location_area(e.get("location"))} for e in employees]
     return [p for p in people if p["name"] and p["role"] in ROLES]
 
 
@@ -34,15 +50,47 @@ def save(people, as_of, cache):
     cache.write_text(json.dumps({"as_of": as_of.isoformat(), "people": people}, indent=1), encoding="utf-8")
 
 
+# Runs inside the container. Prints the reply, or only the type of error.
+_IN_CONTAINER = """
+import os, sys, urllib.error, urllib.request
+req = urllib.request.Request(os.environ["ZING_CALL"], headers={"X-Api-Key": os.environ["ZING_API_KEY"]})
+try:
+    with urllib.request.urlopen(req, timeout=60) as r:
+        sys.stdout.buffer.write(r.read())
+except urllib.error.HTTPError as e:
+    sys.exit(f"HTTP {e.code}")
+except Exception as e:
+    sys.exit(type(e).__name__)
+"""
+
+
+def call_api(url, key):
+    """The reply as text. Uses a container on the HR network where Docker is available, else a direct call."""
+    if not shutil.which("docker"):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"X-Api-Key": key}), timeout=60) as r:
+            return r.read()
+    # -e NAME without a value passes it from the environment, so the key is not in the command line.
+    done = subprocess.run(
+        ["docker", "run", "--rm", "--network", cfg.HR_DOCKER_NETWORK, "-e", "ZING_CALL", "-e", "ZING_API_KEY",
+         cfg.HR_DOCKER_IMAGE, "python", "-c", _IN_CONTAINER],
+        env={**os.environ, "ZING_CALL": url, "ZING_API_KEY": key},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    if done.returncode:
+        lines = done.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(f"in Docker: {lines[-1][:120] if lines else 'no message'}")
+    return done.stdout
+
+
 def fetch_zing():
     url, key = os.getenv("ZING_API_URL", ""), os.getenv("ZING_API_KEY", "")
     if not url or not key:
         raise RuntimeError("ZING_API_URL or ZING_API_KEY is not set")
-    query = urllib.parse.urlencode([("role", r.lower()) for r in ROLES])
-    req = urllib.request.Request(f"{url}?{query}", headers={"X-Api-Key": key})
+    # The role filter is case-sensitive: "pm" returns nobody, "PM" works.
+    query = urllib.parse.urlencode([("role", r) for r in ROLES])
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            employees = json.load(r)["employees"]
+        employees = json.loads(call_api(f"{url}?{query}", key))["employees"]
+    except RuntimeError as exc:   # from Docker: holds no key or request details
+        raise RuntimeError(f"Zing HR call failed ({exc})") from None
     except Exception as exc:   # the message may hold request details, so only its type is reported
         raise RuntimeError(f"Zing HR call failed ({type(exc).__name__})") from None
     people = clean(e for e in employees if _s(e.get("is_active")).lower() in ("1", "true", "yes", "y", "active"))

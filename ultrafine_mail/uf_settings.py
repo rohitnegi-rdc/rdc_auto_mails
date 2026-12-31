@@ -31,6 +31,25 @@ MAKE_PO, CHANGE_BOM, EXPLORE = "Make PO now", "Change BOM", "To explore"
 # Zing HR city spelling -> name shown in the report
 AREA_NAMES = {"Chattisgarh": "Chhattisgarh", "Orrisa": "Odisha", "UP": "Uttar Pradesh"}
 
+# The HR API sends "location" ("MUM-Uran"), not a city. The part before the dash gives the area.
+# A location that is not covered here is not guessed: the person is listed in the run output.
+LOCATION_AREAS = {
+    "AP": "Andhra Pradesh", "ASM": "Assam", "BG": "Bangalore", "BHR": "Bihar", "CHA": "Chhattisgarh", "CHE": "Chennai",
+    "GOA": "Goa", "GUJ": "Gujarat", "HYD": "Hyderabad", "JHA": "Jharkhand", "JK": "Jammu", "KER": "Kerala",
+    "KOL": "Kolkata", "MP": "Madhya Pradesh", "MUM": "Mumbai", "NCR": "NCR", "ODI": "Odisha", "PB": "Punjab",
+    "PUN": "Pune", "RAJ": "Rajasthan", "UP": "Uttar Pradesh", "UTR": "Uttarakhand",
+}
+# These codes cover several areas, so the place after the dash decides (first words of it).
+LOCATION_PLACES = {
+    ("KAR", "Mangalore"): "Mangalore", ("KAR", "Belgaon"): "Bangalore",
+    ("MH", "Nagpur"): "Nagpur", ("MH", "Chh. Sambhaji Nagar"): "Aurangabad",
+    ("TN", "Coimbatore"): "Coimbatore", ("TN", "Trichy"): "Trichy",
+}
+
+# The HR API answers only inside this Docker network, so the names are fetched in a short-lived container.
+HR_DOCKER_NETWORK = "rdc-hr-platform_hr"
+HR_DOCKER_IMAGE = "python:3.12-slim"
+
 # Areas shown together in the report. BM and ATM are still matched on the separate areas.
 AREA_GROUPS = {
     "Bangalore": "Bengaluru and Mangalore", "Mangalore": "Bengaluru and Mangalore",

@@ -84,6 +84,33 @@ class Names(unittest.TestCase):
             people.get_people(cache, lambda: staff)
             self.assertEqual(people.get_people(cache, fail)[0], staff)
 
+    def test_hr_call_with_and_without_docker(self):
+        body = json.dumps({"employees": [
+            {"employee_name": "X", "role": "PM", "plant_code": "MU1", "location": "MUM-Uran", "is_active": True},
+            {"employee_name": "Gone", "role": "PM", "plant_code": "MU2", "location": "MUM-Uran", "is_active": False}]}).encode()
+        full, staff = "http://hr/x?role=PM&role=BM&role=ATM", [person("X", "PM", "MU1", "Mumbai")]
+        env = unittest.mock.patch.dict("os.environ", {"ZING_API_URL": "http://hr/x", "ZING_API_KEY": "SECRET"})
+        with env, unittest.mock.patch("shutil.which", return_value=None), unittest.mock.patch("urllib.request.urlopen") as call:
+            call.return_value.__enter__.return_value.read.return_value = body
+            self.assertEqual(people.fetch_zing(), staff)
+            self.assertEqual(call.call_args[0][0].full_url, full)
+        with env, unittest.mock.patch("shutil.which", return_value="docker"), unittest.mock.patch("subprocess.run") as run:
+            run.return_value = unittest.mock.Mock(returncode=0, stdout=body)
+            self.assertEqual(people.fetch_zing(), staff)
+            self.assertNotIn("SECRET", " ".join(run.call_args[0][0]))   # the key is not in the command line
+            self.assertEqual(run.call_args[1]["env"]["ZING_CALL"], full)
+            run.return_value = unittest.mock.Mock(returncode=1, stderr=b"HTTP 401")
+            self.assertRaisesRegex(RuntimeError, "HTTP 401", people.fetch_zing)
+
+    def test_hr_location_gives_the_area(self):
+        for location, area in (("MUM-Uran", "Mumbai"), ("BG - Area Office", "Bangalore"), ("KOL -Kalyani Bypass", "Kolkata"),
+                               ("MH- Chh. Sambhaji Nagar", "Aurangabad"), ("MH-Nagpur 1", "Nagpur"), ("KAR-Mangalore", "Mangalore"),
+                               ("KAR-Belgaon Dalmia", "Bangalore"), ("TN-Coimbatore 1", "Coimbatore"), ("MH-Nashik", ""),
+                               ("Head Office-Ultrafine", ""), ("ROBO - Mumbai", ""), ("RO-Bangalore", ""), ("", "")):
+            self.assertEqual(people.location_area(location), area)
+        known = {a for a in report.load_areas().values()}
+        self.assertLessEqual({*cfg.LOCATION_AREAS.values(), *cfg.LOCATION_PLACES.values()}, known)
+
     def test_red_cell_shows_first_action(self):
         z, l = report.ZERO, report.LOW
         self.assertEqual(report.action_cell({"status": [l, z], "onhand": 0}), "onhand")
